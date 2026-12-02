@@ -48,15 +48,15 @@ Configuración (S11):
     python3 tools/framextv_dl.py config doctor         # rutas, permisos, ffmpeg
     Precedencia: flag > entorno > fichero > default. Ver docs/CONFIG.md.
 
-Idioma (--audio): castellano peninsular por defecto. Si el título no tiene pista
-castellano no se descarga nada: se listan los audios disponibles y se sale con 3.
-Un idioma distinto se autoriza con --audio latino|vose|vo|any, y el inglés de
-framextv también con --fuente framextv.
+Idioma (--audio): VO (versión original) por defecto. Si el título no tiene pista
+VO no se descarga nada: se listan los audios disponibles y se sale con 3.
+Cualquier otro idioma hay que pedirlo explícitamente, con
+--audio castellano|latino|vose|any.
 
 Variables de entorno:
     VERDUFLIX_CONFIG       ruta explícita del fichero de configuración TOML
     VERDUFLIX_MEDIA_ROOT   raíz de biblioteca (default: /srv/media)
-    VERDUFLIX_AUDIO        idioma de audio por defecto (default: castellano)
+    VERDUFLIX_AUDIO        idioma de audio por defecto (default: vo)
     VERDUFLIX_SOURCES      fuentes habilitadas, separadas por coma (default: las tres)
     VERDUFLIX_WORKERS      descargas de segmento en paralelo (default: 2)
     VERDUFLIX_SUBS         idioma de subtítulos por defecto (default: desactivado)
@@ -111,10 +111,42 @@ ORIGIN = {"Origin": "https://framextv.cc", "Referer": "https://framextv.cc/"}
 TIMEOUT = 30
 STREAM_TIMEOUT = 60
 SEGMENT_ATTEMPTS = 5
+# Un remux con -c copy de una película larga tarda minutos en este CPU; el tope
+# existe para que un ffmpeg colgado no bloquee la ejecución para siempre.
+REMUX_TIMEOUT = 900
 
-# Descargas de segmento en paralelo. Este host tiene 2 núcleos y 3.7 GiB de RAM:
+# Descargas de segmento en paralelo. Este host tiene 2 núcleos y 2.9 GiB de RAM:
 # el valor 8 heredado del bot no acelera nada aquí, solo acerca el OOM.
 DEFAULT_WORKERS = vfc.DEFAULTS["workers"]
+
+
+# Una petición y un handshake TCP+TLS por segmento es puro coste en este CPU: la
+# sesión reusa la conexión. Es por hilo porque `requests.Session` no es segura
+# entre hilos y las descargas van en un ThreadPoolExecutor.
+_thread_local = threading.local()
+
+
+def _new_session() -> requests.Session:
+    sess = requests.Session()
+    adapter = requests.adapters.HTTPAdapter(
+        pool_connections=1, pool_maxsize=max(1, DEFAULT_WORKERS)
+    )
+    sess.mount("http://", adapter)
+    sess.mount("https://", adapter)
+    return sess
+
+
+def session() -> requests.Session:
+    """Sesión HTTP del hilo actual, creada la primera vez que se usa."""
+    sess = getattr(_thread_local, "session", None)
+    if sess is None:
+        sess = _thread_local.session = _new_session()
+    return sess
+
+
+def _http_get(url: str, **kwargs) -> requests.Response:
+    """Única puerta HTTP del módulo: siempre por la sesión, nunca `requests.get`."""
+    return session().get(url, **kwargs)
 
 # El modo "auto" del agregador devuelve vacío de forma intermitente; probar
 # proveedores explícitos en orden hasta que uno responda. El que funciona se
@@ -151,9 +183,21 @@ def _provider_module(provider: str):
     )
 
 
+# Memo del resolutor: `search_all` y el resolver canónico piden lo mismo a la API
+# frameXTV (TMDB) con el mismo término. Vive lo que dura un `resolve_item`.
+_FRAMEXTV_MEMO: dict[str, list[Item]] = {}
+
+
+def _framextv_search(term: str) -> list[Item]:
+    """Una sola petición a frameXTV por término, dentro de una resolución."""
+    if term not in _FRAMEXTV_MEMO:
+        _FRAMEXTV_MEMO[term] = search(term)
+    return _FRAMEXTV_MEMO[term]
+
+
 def provider_search(term: str, provider: str = "framextv") -> list[Item]:
     module = _provider_module(provider)
-    return search(term) if module is None else module.search(term)
+    return _framextv_search(term) if module is None else module.search(term)
 
 
 def provider_seasons(item: Item, provider: str = "framextv") -> list[int]:
@@ -580,6 +624,21 @@ class Result:
     skipped: list[Path] = field(default_factory=list)
     # Decisión de idioma aplicada (S9): qué pista se usó y con qué autorización.
     audio: dict | None = None
+    # Duración ya medida durante la descarga: `ffprobe` es caro en este CPU y no
+    # se repite lo que ya se sabe.
+    durations: dict[Path, float] = field(default_factory=dict)
+
+    def duration_of(self, path: Path) -> float:
+        """Duración del archivo; sondea una sola vez y recuerda el resultado.
+
+        Un 0.0 es un fallo de sondeo, no un dato: no se memoriza.
+        """
+        if path not in self.durations:
+            duration = verify(path)[0]
+            if duration > 0:
+                self.durations[path] = duration
+            return duration
+        return self.durations[path]
 
 
 # --------------------------------------------------------------------- binarios
@@ -610,7 +669,7 @@ def _api_call(path: str, params: dict | None = None, timeout: int = TIMEOUT) -> 
     last: Exception | None = None
     for base in API_BASES:
         try:
-            r = requests.get(
+            r = _http_get(
                 f"{base}{path}", params=params, headers={**HEADERS, **ORIGIN}, timeout=timeout
             )
             r.raise_for_status()
@@ -943,6 +1002,7 @@ def resolve_item(
     term, season, episode = parse_query(text)
     if not term:
         raise FrameXError("consulta vacía")
+    _FRAMEXTV_MEMO.clear()  # cada resolución vuelve a preguntar a la API
     provider = (provider or "auto").strip().lower()
     if provider != "auto":
         _provider_module(provider)  # falla claro antes de tocar la red
@@ -962,7 +1022,7 @@ def resolve_item(
 
     if not items and provider != "framextv":
         try:
-            canonical = search(term)  # API frameXTV = TMDB
+            canonical = _framextv_search(term)  # API frameXTV = TMDB
         except FrameXError:
             canonical = []
         if canonical:
@@ -1111,7 +1171,7 @@ def stream_with_fallback(
 
 
 def fetch_playlist(url: str, _depth: int = 0, headers: dict | None = None) -> list[tuple[str, float]]:
-    r = requests.get(url, headers={**HEADERS, **(headers or {})}, timeout=TIMEOUT)
+    r = _http_get(url, headers={**HEADERS, **(headers or {})}, timeout=TIMEOUT)
     r.raise_for_status()
     text = r.text
 
@@ -1157,7 +1217,7 @@ def estimate_bytes(segments: list[tuple[str, float]], headers: dict | None = Non
     total_dur = sum(d for _, d in segments) or 1.0
     first_url, first_dur = segments[0]
     try:
-        with requests.get(first_url, headers={**HEADERS, **(headers or {})}, timeout=TIMEOUT, stream=True) as r:
+        with _http_get(first_url, headers={**HEADERS, **(headers or {})}, timeout=TIMEOUT, stream=True) as r:
             r.raise_for_status()
             size = int(r.headers.get("Content-Length") or 0)
         if size and first_dur:
@@ -1207,7 +1267,7 @@ def _download_segment(
     last: Exception | None = None
     for attempt in range(1, SEGMENT_ATTEMPTS + 1):
         try:
-            r = requests.get(url, headers={**HEADERS, **(headers or {})}, timeout=TIMEOUT)
+            r = _http_get(url, headers={**HEADERS, **(headers or {})}, timeout=TIMEOUT)
             r.raise_for_status()
             if not _is_media_chunk(r.content):
                 raise FrameXError(
@@ -1270,11 +1330,19 @@ def remux(concat: Path, target: Path) -> None:
         ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-y",
         "-i", str(concat), "-c", "copy", "-bsf:a", "aac_adtstoasc", str(tmp),
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=REMUX_TIMEOUT
+        )
+    except subprocess.TimeoutExpired:
+        tmp.unlink(missing_ok=True)
+        raise FrameXError(f"ffmpeg no terminó en {REMUX_TIMEOUT} s: remux abortado")
     if result.returncode != 0:
+        tmp.unlink(missing_ok=True)
         detail = (result.stderr or "").strip().splitlines()[-3:]
         raise FrameXError(f"ffmpeg falló ({result.returncode}): {' | '.join(detail)}")
     if not tmp.exists() or tmp.stat().st_size == 0:
+        tmp.unlink(missing_ok=True)
         raise FrameXError("ffmpeg no generó salida")
     tmp.replace(target)
     library_file(target)
@@ -1304,7 +1372,7 @@ def download_subtitle(url: str, target: Path) -> Path | None:
     `target` ya incluye el idioma (ej. "Movie (1999).es"); no se le quita sufijo.
     """
     try:
-        r = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+        r = _http_get(url, headers=HEADERS, timeout=TIMEOUT)
         r.raise_for_status()
         text = r.text.strip()
         if not text or "-->" not in text[:2000]:
@@ -1496,7 +1564,7 @@ def parse_subtitle_tracks(text: str, base_url: str) -> list[SubtitleTrack]:
 
 def fetch_subtitle_tracks(url: str) -> list[SubtitleTrack]:
     try:
-        r = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+        r = _http_get(url, headers=HEADERS, timeout=TIMEOUT)
         if r.ok and "#EXT-X-MEDIA" in r.text:
             return parse_subtitle_tracks(r.text, url)
     except Exception:
@@ -1523,7 +1591,7 @@ def join_vtt(parts: list[str]) -> str:
 def download_native_subtitle(track: SubtitleTrack, target: Path) -> Path | None:
     """Baja una pista de subtítulos del manifiesto (perfectamente sincronizada)."""
     try:
-        r = requests.get(track.url, headers=HEADERS, timeout=TIMEOUT)
+        r = _http_get(track.url, headers=HEADERS, timeout=TIMEOUT)
         r.raise_for_status()
         text = r.text
         if "#EXTM3U" in text:  # media playlist de segmentos WebVTT
@@ -1534,7 +1602,7 @@ def download_native_subtitle(track: SubtitleTrack, target: Path) -> Path | None:
             ]
             parts = []
             for seg_url in urls:
-                seg = requests.get(seg_url, headers=HEADERS, timeout=TIMEOUT)
+                seg = _http_get(seg_url, headers=HEADERS, timeout=TIMEOUT)
                 seg.raise_for_status()
                 parts.append(seg.text)
             if not parts:
@@ -1570,7 +1638,7 @@ def _download_one(
     provider: str = "framextv",
     audio: str | None = None,
     consent: bool = False,
-) -> Path:
+) -> tuple[Path, float]:
     if target.exists() and not force:
         duration, err = verify(target)
         if duration > 0:
@@ -1644,7 +1712,6 @@ def _download_one(
     if duration <= 0:
         target.unlink(missing_ok=True)
         raise FrameXError(f"archivo inválido tras remux: {err}")
-
     if subs_lang:
         wanted = normalize_lang(subs_lang)
         # 1) pista nativa del manifiesto: misma fuente, sin desfase
@@ -1659,7 +1726,7 @@ def _download_one(
             sub = pick_subtitle(subtitles, subs_lang)
             if sub:
                 download_subtitle(sub.url, target.with_name(f"{target.stem}.{normalize_lang(sub.lang)}"))
-    return target
+    return target, duration
 
 
 class _AlreadyHave(Exception):
@@ -1802,6 +1869,7 @@ def download_item(
     outputs: list[Path] = []
     failures: list[str] = []
     skipped: list[Path] = []
+    durations: dict[Path, float] = {}
     last_flush = {"t": 0.0}
 
     def mark(target: Path, status: str, **fields) -> None:
@@ -1829,14 +1897,14 @@ def download_item(
                         pass
 
         try:
-            path = _download_one(
+            path, duration = _download_one(
                 item, target, s, e, ename, subs_lang, limit, workers, tracked, cancel, force, root,
                 provider,
                 audio=(decision or {}).get("requested_audio"),
                 consent=bool((decision or {}).get("consent")),
             )
             outputs.append(path)
-            duration, _ = verify(path)
+            durations[path] = duration
             mark(target, "ready", bytes=path.stat().st_size, duration=duration)
             return True
         except AudioDecisionRequired:
@@ -1883,7 +1951,8 @@ def download_item(
             conn.close()
 
     ok = not failures and bool(outputs or skipped)
-    return Result(ok, detail, kind, outputs, failures, skipped, audio=decision)
+    return Result(ok, detail, kind, outputs, failures, skipped, audio=decision,
+                  durations=durations)
 
 
 def _resolve_query(
@@ -1947,8 +2016,8 @@ def download_query(
 ) -> Result:
     """Resuelve el texto a un Item y delega la descarga en `download_item`.
 
-    Antes de descargar se comprueba el idioma (S9): si no hay pista castellano y
-    no se pidió otro idioma, lanza `AudioDecisionRequired` sin tocar segmentos.
+    Antes de descargar se comprueba el idioma (S9): si no hay pista VO y no se
+    pidió otro idioma, lanza `AudioDecisionRequired` sin tocar segmentos.
     """
     _term, provider, item, candidates, season, episode = _resolve_query(
         text, pick, provider
@@ -2118,7 +2187,7 @@ def json_payload(
     if result is not None:
         outputs = []
         for path in result.outputs:
-            duration, _err = verify(path)
+            duration = result.duration_of(path)
             outputs.append({
                 "path": str(path),
                 "bytes": path.stat().st_size if path.exists() else 0,
@@ -2199,16 +2268,16 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--limit", type=float, help="segundos a capturar (prueba, no para biblioteca)")
     ap.add_argument("--workers", type=int, default=vfc.value("workers"),
                     help=f"descargas de segmento en paralelo (default: {vfc.value('workers')}). "
-                         "Este host tiene 2 núcleos y 3.7 GiB de RAM: más workers "
+                         "Este host tiene 2 núcleos y 2.9 GiB de RAM: más workers "
                          "no descarga antes, arriesga quedarse sin memoria (OOM)")
     ap.add_argument("--force", action="store_true", help="re-descargar aunque exista")
     ap.add_argument("--fuente", choices=["auto", *PROVIDERS], default="auto",
                     help="fuente de los datos (default: auto = todas, con fallback). "
                          "--fuente framextv es consentimiento explícito para su inglés")
     ap.add_argument("--audio", choices=list(apol.AUDIO_CHOICES), default=vfc.value("audio"),
-                    help="idioma de audio aceptado (default: castellano). Solo 'castellano' "
-                         "autoriza una descarga por sí solo; si no existe y no se pide otro "
-                         "idioma, no se descarga nada y se sale con 3. 'any' acepta "
+                    help="idioma de audio aceptado (default: vo = versión original). "
+                         "Solo 'vo' autoriza una descarga por sí solo; si no existe y no se "
+                         "pide otro idioma, no se descarga nada y se sale con 3. 'any' acepta "
                          "cualquier pista disponible")
     ap.add_argument("--json", action="store_true",
                     help="emitir UN objeto JSON por stdout (nada más; errores a stderr)")
@@ -2350,7 +2419,7 @@ def main() -> int:
     if result.audio and not announced["audio"]:  # p. ej. quedó en 'ya existía'
         print(f"  audio: {format_audio(result.audio)}")
     for path in result.outputs:
-        duration, _ = verify(path)
+        duration = result.duration_of(path)
         size = path.stat().st_size / 1024 / 1024
         print(f"OK  {path}  ({size:.1f} MB, {_fmt_duration(duration)})")
     for path in result.skipped:

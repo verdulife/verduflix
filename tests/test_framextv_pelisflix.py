@@ -479,14 +479,17 @@ class DispatchTest(unittest.TestCase):
                  mock.patch.object(dl, "estimate_bytes", return_value=0), \
                  mock.patch.object(dl, "download_segments", return_value=Path(tmp) / "concat.ts"), \
                  mock.patch.object(dl, "remux", side_effect=fake_remux), \
-                 mock.patch.object(dl, "verify", return_value=(10.0, None)), \
+                 mock.patch.object(dl, "verify", return_value=(10.0, None)) as verify, \
                  mock.patch.object(dl, "fetch_subtitle_tracks") as tracks:
                 result = dl.download_query(
                     "breaking bad s1e1", root=root, subs_lang="es",
-                    track=False, provider="pelisflix",
+                    track=False, provider="pelisflix", audio="castellano",
                 )
             self.assertEqual(result.outputs, [target])
             self.assertTrue(target.exists())
+        # Un archivo terminado se sondea una vez, no dos.
+        self.assertEqual(verify.call_count, 1)
+        self.assertEqual(result.duration_of(result.outputs[0]), 10.0)
         self.assertEqual(result.failures, [])
         self.assertEqual(stream.call_args.args[0].id, item.id)
         self.assertEqual(stream.call_args.args[0].sources, ("pelisflix",))
@@ -517,7 +520,7 @@ class DispatchTest(unittest.TestCase):
                  mock.patch.object(dl, "download_subtitle") as subs:
                 result = dl.download_query(
                     "spider-man un nuevo dia", root=root, subs_lang="es",
-                    track=False, provider="pelisflix",
+                    track=False, provider="pelisflix", audio="castellano",
                 )
             self.assertEqual(result.outputs, [target])
             self.assertTrue(target.exists())

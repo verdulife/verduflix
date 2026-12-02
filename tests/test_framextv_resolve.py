@@ -303,7 +303,8 @@ class AmbiguousQueryDownloadTest(unittest.TestCase):
         with mock.patch.object(dl, "provider_search", return_value=items), \
              mock.patch.object(dl, "item_audios", return_value=PAGE_AUDIOS), \
              mock.patch.object(dl, "_download_one", side_effect=dl.FrameXError("corte")):
-            result = dl.download_query("the matrix", provider="pelisflix", track=False)
+            result = dl.download_query("the matrix", provider="pelisflix", track=False,
+                                       audio="castellano")
         self.assertIsInstance(result, dl.Result)
         self.assertFalse(result.ok)
         self.assertIn("corte", result.failures[0])
@@ -314,7 +315,8 @@ class AmbiguousQueryDownloadTest(unittest.TestCase):
              mock.patch.object(dl, "item_audios", return_value=PAGE_AUDIOS), \
              mock.patch.object(dl, "_download_one", side_effect=dl.FrameXError("corte")):
             result = dl.download_query(
-                "spider-man un nuevo dia", provider="pelisflix", track=False
+                "spider-man un nuevo dia", provider="pelisflix", track=False,
+                audio="castellano",
             )
         self.assertIsInstance(result, dl.Result)
         self.assertFalse(result.ok)
@@ -324,7 +326,8 @@ class AmbiguousQueryDownloadTest(unittest.TestCase):
              mock.patch.object(dl, "item_audios", return_value=PAGE_AUDIOS), \
              mock.patch.object(dl, "_download_one", side_effect=dl.FrameXError("corte")):
             result = dl.download_query(
-                "harry potter", provider="pelisflix", track=False, pick=2
+                "harry potter", provider="pelisflix", track=False, pick=2,
+                audio="castellano",
             )
         self.assertIsInstance(result, dl.Result)
         self.assertFalse(result.ok)
@@ -362,7 +365,8 @@ class DownloadItemTest(unittest.TestCase):
         with mock.patch.object(dl, "provider_search", return_value=[item]), \
              mock.patch.object(dl, "item_audios", return_value=PAGE_AUDIOS), \
              mock.patch.object(dl, "download_item", return_value=sentinel) as download_item:
-            result = dl.download_query("the matrix", provider="pelisflix", track=False)
+            result = dl.download_query("the matrix", provider="pelisflix", track=False,
+                                       audio="castellano")
         self.assertIs(result, sentinel)
         self.assertEqual(download_item.call_args.args[1:], ("the matrix", None, None))
         self.assertEqual(download_item.call_args.args[0].id, item.id)
@@ -670,6 +674,23 @@ class ResolveItemAutoTest(unittest.TestCase):
         self.assertIn("nada de nada", message)
         self.assertIn("ninguna fuente", message)
 
+    def test_auto_asks_framextv_once_per_term(self):
+        """`search_all` y el resolver canónico comparten petición, no la repiten."""
+        with mock.patch.object(dl, "search_all", return_value=[]), \
+             mock.patch.object(dl, "search", return_value=[]) as tmdb_search:
+            with self.assertRaises(dl.FrameXError):
+                dl.resolve_item("rick y morty")
+        self.assertEqual(tmdb_search.call_args_list, [mock.call("rick y morty")])
+
+    def test_memo_does_not_leak_between_resolutions(self):
+        """Cada resolución vuelve a preguntar: el memo dura una sola llamada."""
+        with mock.patch.object(dl, "search_all", return_value=[]), \
+             mock.patch.object(dl, "search", return_value=[]) as tmdb_search:
+            for _ in range(2):
+                with self.assertRaises(dl.FrameXError):
+                    dl.resolve_item("rick y morty")
+        self.assertEqual(tmdb_search.call_count, 2)
+
     def test_explicit_provider_stamps_the_source(self):
         item = dl.Item("p1", "The Matrix", "movie", "1999")
         with mock.patch.object(dl, "provider_search", return_value=[item]) as search:
@@ -689,6 +710,51 @@ class ResolveItemAutoTest(unittest.TestCase):
             got, _candidates, _s, _e = dl.resolve_item("the matrix", provider="pelisflix")
         self.assertEqual(got.source_ids, (("pelisflix", "p1"),))
         self.assertEqual(got.sources, ("pelisflix",))
+
+
+class FramextvMemoTest(unittest.TestCase):
+    """Una sola petición a frameXTV por término y resolución."""
+
+    ITEM = dl.Item("603", "The Matrix", "movie", "1999")
+
+    def test_search_all_and_the_variant_loop_share_one_request(self):
+        calls = []
+
+        def fake(term):
+            calls.append(term)
+            return [self.ITEM]
+
+        with mock.patch.object(dl, "search", side_effect=fake), \
+             mock.patch.object(dl, "enabled_sources", return_value=("framextv",)):
+            dl.resolve_item("the matrix", provider="auto")
+        self.assertEqual(calls, ["the matrix"])
+
+    def test_the_canonical_resolver_replays_the_cached_empty(self):
+        calls = []
+
+        def fake(term):
+            calls.append(term)
+            return []
+
+        with mock.patch.object(dl, "search", side_effect=fake), \
+             mock.patch.object(dl, "enabled_sources", return_value=("framextv",)):
+            with self.assertRaises(dl.FrameXError):
+                dl.resolve_item("matrix", provider="auto")
+        self.assertEqual(calls, ["matrix"])
+
+    def test_each_resolution_asks_framextv_again(self):
+        calls = []
+
+        def fake(term):
+            calls.append(term)
+            return [self.ITEM]
+
+        for _ in range(2):
+            with mock.patch.object(dl, "search", side_effect=fake), \
+                 mock.patch.object(dl, "enabled_sources", return_value=("framextv",)):
+                dl.resolve_item("the matrix", provider="auto")
+            self.assertEqual(calls, ["the matrix"])
+            calls.clear()
 
 
 class StreamFallbackTest(unittest.TestCase):

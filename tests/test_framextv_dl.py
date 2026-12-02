@@ -5,6 +5,7 @@ import os
 import stat
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -152,7 +153,7 @@ class SubtitleTest(unittest.TestCase):
             srt = "1\n00:00:01,000 --> 00:00:02,000\nhola\n"
             resp = mock.Mock(text=srt, status_code=200)
             resp.raise_for_status = lambda: None
-            with mock.patch.object(dl.requests, "get", return_value=resp):
+            with mock.patch.object(dl, "_http_get", return_value=resp):
                 out = dl.download_subtitle("http://x/sub", target)
             self.assertEqual(out.name, "Movie (1999).es.srt")
             self.assertEqual(out.read_text(encoding="utf-8").strip().splitlines()[0], "1")
@@ -268,12 +269,38 @@ class LibraryPermissionsTest(unittest.TestCase):
         self.assertEqual(self._mode(movies), 0o2750)
         self.assertEqual(self._mode(target.parent), 0o2775)
 
+    def test_remux_gives_up_when_ffmpeg_hangs(self):
+        """Un ffmpeg que no termina es un error claro, no una espera infinita."""
+        concat = self.root / "concat.ts"
+        concat.write_bytes(b"x")
+        target = dl.movie_target(dl.Item("1", "Obsesión", "movie", "2016"), self.root)
+        expired = dl.subprocess.TimeoutExpired("ffmpeg", dl.REMUX_TIMEOUT)
+        with mock.patch.object(dl.subprocess, "run", side_effect=expired):
+            with self.assertRaises(dl.FrameXError) as ctx:
+                dl.remux(concat, target)
+        self.assertIn("ffmpeg", str(ctx.exception))
+        self.assertFalse(target.exists())
+
+    def test_failed_remux_leaves_no_partial_file(self):
+        concat = self.root / "concat.ts"
+        concat.write_bytes(b"x")
+        target = dl.movie_target(dl.Item("1", "Obsesión", "movie", "2016"), self.root)
+        part = target.with_suffix(".part.mp4")
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(b"medias")
+        failed = mock.Mock(returncode=1, stderr="boom", stdout="")
+        with mock.patch.object(dl.subprocess, "run", return_value=failed):
+            with self.assertRaises(dl.FrameXError):
+                dl.remux(concat, target)
+        self.assertFalse(part.exists())
+        self.assertFalse(target.exists())
+
     def test_srt_sidecar_is_group_readable(self):
         target = self.root / "Movie (1999).es"
         srt = "1\n00:00:01,000 --> 00:00:02,000\nhola\n"
         resp = mock.Mock(text=srt, status_code=200)
         resp.raise_for_status = lambda: None
-        with mock.patch.object(dl.requests, "get", return_value=resp):
+        with mock.patch.object(dl, "_http_get", return_value=resp):
             out = dl.download_subtitle("http://x/sub", target)
         self.assertEqual(out.name, "Movie (1999).es.srt")
         self.assertEqual(self._mode(out), 0o644)
@@ -283,7 +310,7 @@ class LibraryPermissionsTest(unittest.TestCase):
         vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nhola\n"
         resp = mock.Mock(text=vtt, status_code=200)
         resp.raise_for_status = lambda: None
-        with mock.patch.object(dl.requests, "get", return_value=resp):
+        with mock.patch.object(dl, "_http_get", return_value=resp):
             out = dl.download_native_subtitle(track, self.root / "Movie (1999).es")
         self.assertEqual(out.name, "Movie (1999).es.vtt")
         self.assertEqual(self._mode(out), 0o644)
@@ -300,7 +327,7 @@ class PlaylistTest(unittest.TestCase):
         )
         resp = mock.Mock(text=playlist, status_code=200)
         resp.raise_for_status = lambda: None
-        with mock.patch.object(dl.requests, "get", return_value=resp):
+        with mock.patch.object(dl, "_http_get", return_value=resp):
             segs = dl.fetch_playlist("https://cdn.example/x/master.m3u8?t=1")
         self.assertEqual(segs[0][0], "https://cdn.example/x/seg-1-v1-a1.ts?t=abc")
         self.assertEqual(segs[1][0], "https://cdn.example/x/seg-2-v1-a1.ts?t=def")
@@ -311,7 +338,7 @@ class PlaylistTest(unittest.TestCase):
         playlist = "#EXTM3U\n#EXTINF:10.0,\nhttps://cdn.example/a.ts\n"
         resp = mock.Mock(text=playlist, status_code=200)
         resp.raise_for_status = lambda: None
-        with mock.patch.object(dl.requests, "get", return_value=resp):
+        with mock.patch.object(dl, "_http_get", return_value=resp):
             segs = dl.fetch_playlist("https://cdn.example/x/master.m3u8")
         self.assertEqual(segs[0][0], "https://cdn.example/a.ts")
 
@@ -342,6 +369,111 @@ class ExistingSeriesDirTest(unittest.TestCase):
 
     def test_none_when_no_match(self):
         self.assertIsNone(dl.existing_series_dir(self.conn, self.show))
+
+
+class ResultDurationTest(unittest.TestCase):
+    def test_unknown_duration_is_probed_once_and_reused(self):
+        path = Path("/x/Movie (1999).mp4")
+        result = dl.Result(True, "t", "d", outputs=[path])
+        with mock.patch.object(dl, "verify", return_value=(42.0, None)) as verify:
+            self.assertEqual(result.duration_of(path), 42.0)
+            self.assertEqual(result.duration_of(path), 42.0)
+        verify.assert_called_once_with(path)
+
+    def test_known_duration_skips_ffprobe(self):
+        path = Path("/x/Movie (1999).mp4")
+        result = dl.Result(True, "t", "d", outputs=[path], durations={path: 7.0})
+        with mock.patch.object(dl, "verify") as verify:
+            self.assertEqual(result.duration_of(path), 7.0)
+        verify.assert_not_called()
+
+    def test_zero_duration_is_not_cached(self):
+        """Un 0.0 es un fallo de sondeo, no un dato que se memorice."""
+        path = Path("/x/Ghost (1999).mp4")
+        result = dl.Result(True, "t", "d", outputs=[path])
+        with mock.patch.object(dl, "verify", side_effect=[(0.0, "no existe"), (42.0, None)]):
+            self.assertEqual(result.duration_of(path), 0.0)
+            self.assertEqual(result.duration_of(path), 42.0)
+
+    def test_remux_drops_an_empty_output_partial(self):
+        """ffmpeg con rc=0 y salida vacía tampoco deja `*.part.mp4`."""
+        with tempfile.TemporaryDirectory() as tmp:
+            node = Path(tmp)
+            concat = node / "concat.ts"
+            concat.write_bytes(b"x")
+            target = dl.movie_target(dl.Item("1", "Obsesión", "movie", "2016"), node)
+            part = target.with_suffix(".part.mp4")
+            part.parent.mkdir(parents=True, exist_ok=True)
+            part.write_bytes(b"")
+            ok_run = mock.Mock(returncode=0, stderr="", stdout="")
+            with mock.patch.object(dl.subprocess, "run", return_value=ok_run):
+                with self.assertRaises(dl.FrameXError):
+                    dl.remux(concat, target)
+            self.assertFalse(part.exists())
+            self.assertFalse(target.exists())
+
+
+class SessionTest(unittest.TestCase):
+    def setUp(self):
+        dl._thread_local.session = None
+
+    def tearDown(self):
+        dl._thread_local.session = None
+
+    def test_one_session_per_thread(self):
+        """La segunda petición del hilo reusa sesión y conexión."""
+        sess = mock.Mock()
+        with mock.patch.object(dl, "_new_session", side_effect=lambda: sess) as made:
+            self.assertIs(dl.session(), sess)
+            self.assertIs(dl._http_get("https://x/a"), sess.get.return_value)
+            self.assertIs(dl._http_get("https://x/b"), sess.get.return_value)
+        made.assert_called_once_with()
+        self.assertEqual([c.args[0] for c in sess.get.call_args_list],
+                         ["https://x/a", "https://x/b"])
+
+    def test_each_thread_gets_its_own_session(self):
+        """`requests.Session` no es segura entre hilos: una por hilo."""
+        made = []
+        seen = {}
+
+        def factory():
+            sess = mock.Mock()
+            made.append(sess)
+            return sess
+
+        def other():
+            seen["other"] = dl.session()
+
+        with mock.patch.object(dl, "_new_session", side_effect=factory):
+            seen["main"] = dl.session()
+            worker = threading.Thread(target=other)
+            worker.start()
+            worker.join()
+        self.assertIs(seen["main"], made[0])
+        self.assertIs(seen["other"], made[1])
+        self.assertIsNot(seen["main"], seen["other"])
+
+    def test_download_segments_reuses_one_session_per_worker(self):
+        """El pool de segmentos usa una sesión por hilo, nunca una compartida."""
+        resp = mock.Mock(content=b"\x47" * 188)
+        resp.raise_for_status = lambda: None
+        per_thread = {}
+
+        def fake_get(url, **kwargs):
+            per_thread.setdefault(threading.get_ident(), set()).add(id(dl.session()))
+            return resp
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(dl, "_http_get", side_effect=fake_get), \
+             mock.patch.object(dl, "_is_media_chunk", return_value=True), \
+             mock.patch.object(dl, "_new_session", wraps=dl._new_session) as made:
+            dl.download_segments(
+                [(f"https://cdn.example/{i}.ts", 1.0) for i in range(6)],
+                Path(tmp), workers=2,
+            )
+        self.assertEqual(len(per_thread), 2)
+        self.assertTrue(all(len(v) == 1 for v in per_thread.values()))
+        self.assertEqual(made.call_count, 2)
 
 
 if __name__ == "__main__":
